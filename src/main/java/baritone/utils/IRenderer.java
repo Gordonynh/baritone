@@ -31,11 +31,48 @@ import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 
 import java.awt.*;
+import java.util.IdentityHashMap;
+import java.util.Map;
 
 public interface IRenderer {
 
     IEntityRenderManager renderManager = (IEntityRenderManager) Minecraft.getInstance().getEntityRenderDispatcher();
     Settings settings = BaritoneAPI.getSettings();
+
+    /**
+     * Backing allocation of every buffer handed out by {@code start*} that hasn't been ended yet.
+     * <p>
+     * {@link ByteBufferBuilder} owns off-heap memory and is only reclaimed by {@link ByteBufferBuilder#close()},
+     * so each one has to be released when its buffer is ended. Buffers nest (a batched {@code GoalComposite}
+     * keeps a line buffer open while drawing an inner goal, which may open one of its own), and they aren't
+     * necessarily ended in the order they were started, so ownership is tracked per buffer rather than with a
+     * shared instance or a stack. Only ever touched from the render thread.
+     */
+    Map<BufferBuilder, ByteBufferBuilder> allocations = new IdentityHashMap<>();
+
+    static BufferBuilder beginBuffer(PrimitiveTopology topology, VertexFormat format) {
+        final ByteBufferBuilder allocation = new ByteBufferBuilder(256);
+        final BufferBuilder bufferBuilder = new BufferBuilder(allocation, topology, format);
+        allocations.put(bufferBuilder, allocation);
+        return bufferBuilder;
+    }
+
+    /**
+     * Builds and discards the buffer's contents, then frees its backing allocation.
+     * <p>
+     * Minecraft 26.2 removed immediate {@code RenderType} drawing, so nothing is submitted here; vertex
+     * generation is kept valid so that this can be moved into the submit-node pass without touching callers.
+     */
+    static void releaseBuffer(BufferBuilder bufferBuilder) {
+        try (MeshData ignored = bufferBuilder.build()) {
+            // Rendering is intentionally disabled; core pathing remains functional.
+        } finally {
+            final ByteBufferBuilder allocation = allocations.remove(bufferBuilder);
+            if (allocation != null) {
+                allocation.close();
+            }
+        }
+    }
 
     float[] color = new float[]{1.0F, 1.0F, 1.0F, 255.0F};
 
@@ -49,7 +86,7 @@ public interface IRenderer {
 
     static BufferBuilder startLines(Color color, float alpha) {
         glColor(color, alpha);
-        return new BufferBuilder(new ByteBufferBuilder(256), PrimitiveTopology.LINES, DefaultVertexFormat.POSITION_COLOR_NORMAL_LINE_WIDTH);
+        return beginBuffer(PrimitiveTopology.LINES, DefaultVertexFormat.POSITION_COLOR_NORMAL_LINE_WIDTH);
     }
 
     static BufferBuilder startLines(Color color) {
@@ -57,21 +94,15 @@ public interface IRenderer {
     }
 
     static void endLines(BufferBuilder bufferBuilder, boolean ignoredDepth) {
-        // Minecraft 26.2 removed immediate RenderType drawing. Keep vertex generation
-        // valid and release it until this renderer is moved into the submit-node pass.
-        try (MeshData ignored = bufferBuilder.build()) {
-            // Rendering is intentionally disabled; core pathing remains functional.
-        }
+        releaseBuffer(bufferBuilder);
     }
 
     static BufferBuilder startBlockQuads() {
-        return new BufferBuilder(new ByteBufferBuilder(256), PrimitiveTopology.QUADS, DefaultVertexFormat.BLOCK);
+        return beginBuffer(PrimitiveTopology.QUADS, DefaultVertexFormat.BLOCK);
     }
 
     static void endBuffer(BufferBuilder bufferBuilder, RenderType renderType) {
-        try (MeshData ignored = bufferBuilder.build()) {
-            // See endLines: submission must occur during Minecraft's render graph.
-        }
+        releaseBuffer(bufferBuilder);
     }
 
     static void emitLine(BufferBuilder bufferBuilder, PoseStack stack, double x1, double y1, double z1, double x2, double y2, double z2, float lineWidth) {
